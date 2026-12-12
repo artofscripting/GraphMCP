@@ -1,0 +1,40 @@
+<!--
+  WinSW (v2) configuration for the graph-mcp Windows service.
+  graph-mcp-service.exe (WinSW) reads this file from its own folder:
+    graph-mcp-service.exe install | uninstall | start | stop | restart | status
+  The installer fills in the port.
+-->
+<service>
+  <id>GraphMCP</id>
+  <name>Graph MCP Server</name>
+  <description>Draws charts for MCP clients over Streamable HTTP at http://localhost:__PORT__/mcp (graph-mcp __VERSION__).</description>
+  <executable>%BASE%\graph-mcp.exe</executable>
+  <workingdirectory>%BASE%</workingdirectory>
+
+  <env name="PORT" value="__PORT__" />
+  <!-- Loopback only. Exposing the server (HOST=0.0.0.0) gives the network an
+       unauthenticated endpoint: read "Access" in README.md first. -->
+  <env name="HOST" value="127.0.0.1" />
+  <env name="CHARTS_DIR" value="%ProgramData%\GraphMCP\charts" />
+
+  <startmode>Automatic</startmode>
+  <delayedAutoStart>true</delayedAutoStart>
+  <!-- Ctrl+C first (the server shuts down cleanly), then a hard stop. -->
+  <stoptimeout>10 sec</stoptimeout>
+  <onfailure action="restart" delay="10 sec" />
+  <onfailure action="restart" delay="30 sec" />
+  <onfailure action="restart" delay="2 min" />
+  <resetfailure>1 hour</resetfailure>
+
+  <logpath>%ProgramData%\GraphMCP\logs</logpath>
+  <log mode="roll-by-size">
+    <sizeThreshold>10240</sizeThreshold>
+    <keepFiles>5</keepFiles>
+  </log>
+
+  <!-- A low-privilege built-in account instead of LocalSystem. -->
+  <serviceaccount>
+    <domain>NT AUTHORITY</domain>
+    <user>LocalService</user>
+  </serviceaccount>
+</service>

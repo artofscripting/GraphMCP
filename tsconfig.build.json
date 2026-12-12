@@ -1,0 +1,18 @@
+{
+  // Step 1 of the packaged build: the sources are plain ES modules, so tsc
+  // only copies them through to dist/ (no type checking, comments kept).
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": false,
+    "noEmit": false,
+    "outDir": "dist",
+    "rootDir": "src",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "target": "ES2022",
+    "skipLibCheck": true,
+    "noEmitOnError": true,
+    "newLine": "lf"
+  },
+  "include": ["src/**/*.js"]
+}

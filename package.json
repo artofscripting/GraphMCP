@@ -1,0 +1,37 @@
+{
+  "name": "graph-mcp",
+  "version": "1.0.0",
+  "private": true,
+  "description": "MCP server that draws Chart.js charts as PNG, SVG or interactive HTML",
+  "type": "module",
+  "main": "src/server.js",
+  "bin": {
+    "graph-mcp": "src/server.js"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node test/smoke.mjs",
+    "build": "node build/build.mjs",
+    "build:exe": "node build/build.mjs --no-setup",
+    "test:exe": "node -e \"process.env.GRAPH_MCP_BIN=require('path').resolve('out/app/graph-mcp.exe');import('./test/smoke.mjs')\""
+  },
+  "engines": {
+    "node": ">=18.17"
+  },
+  "keywords": [
+    "mcp",
+    "chart.js",
+    "charts"
+  ],
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@napi-rs/canvas": "^1.2.1",
+    "chart.js": "^4.6.3",
+    "world-atlas": "^2.0.2",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "typescript": "^5.9.3"
+  }
+}
