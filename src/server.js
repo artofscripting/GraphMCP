@@ -11,7 +11,19 @@ import http from 'node:http';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { createChartServer, SERVER_INFO, TOOL_NAMES } from './tools.js';
 import { initFonts } from './render.js';
-import { CHARTS_DIR, CONTENT_TYPES, ensureChartsDir, listCharts, resolveChart } from './store.js';
+import {
+  CHARTS_DIR,
+  CONTENT_TYPES,
+  StorageKeyError,
+  decryptBuffer,
+  encryptExisting,
+  ensureChartsDir,
+  generateKey,
+  initStorage,
+  listCharts,
+  readChart,
+  requireKey,
+} from './store.js';
 
 function cliOption(name) {
   const args = process.argv.slice(2);
@@ -177,14 +189,19 @@ const CHART_CSP = {
 };
 
 async function serveChart(req, res, file) {
-  const chart = resolveChart(file);
-  const stat = chart && (await fs.promises.stat(chart.path).catch(() => null));
-  if (!stat || !stat.isFile()) return send(res, 404, 'text/plain; charset=utf-8', 'No such chart.');
-  const headers = { 'Content-Type': CONTENT_TYPES[chart.format], 'Content-Length': stat.size, 'Cache-Control': 'private, max-age=3600' };
+  let chart;
+  try {
+    chart = await readChart(file);
+  } catch (err) {
+    if (!(err instanceof StorageKeyError)) throw err;
+    log(`/charts/${file}: ${err.message}`);
+    return send(res, 500, 'text/plain; charset=utf-8', 'This chart is encrypted and could not be decrypted with the configured key.');
+  }
+  if (!chart) return send(res, 404, 'text/plain; charset=utf-8', 'No such chart.');
+  const headers = { 'Content-Type': CONTENT_TYPES[chart.format], 'Content-Length': chart.body.length, 'Cache-Control': 'private, max-age=3600' };
   if (CHART_CSP[chart.format]) headers['Content-Security-Policy'] = CHART_CSP[chart.format];
   res.writeHead(200, headers);
-  if (req.method === 'HEAD') return res.end();
-  fs.createReadStream(chart.path).on('error', () => res.destroy()).pipe(res);
+  res.end(req.method === 'HEAD' ? undefined : chart.body);
 }
 
 function escapeHtml(text) {
@@ -200,7 +217,7 @@ async function indexPage(baseUrl) {
         chart.format === 'html'
           ? '<span class="interactive">Interactive chart</span>'
           : `<img src="${href}" alt="" loading="lazy">`;
-      return `<a class="tile" href="${href}">${preview}<span class="name">${escapeHtml(chart.file)}</span></a>`;
+      return `<a class="tile" href="${href}">${preview}<span class="name">${escapeHtml(chart.file)}${chart.encrypted ? ' · encrypted' : ''}</span></a>`;
     })
     .join('\n');
   const endpoint = escapeHtml(`${baseUrl}/mcp`);
@@ -269,48 +286,111 @@ async function handle(req, res) {
   return send(res, 404, 'text/plain; charset=utf-8', 'Not found.');
 }
 
+// ---- commands ---------------------------------------------------------------
+//
+//   graph-mcp keygen                      print a new 256-bit key
+//   graph-mcp encrypt-existing            encrypt the plain charts already saved
+//   graph-mcp decrypt <file.enc> [out]    write a decrypted copy (stdout if no out)
+
+const COMMANDS = {
+  keygen() {
+    process.stdout.write(`${generateKey()}\n`);
+  },
+  async 'encrypt-existing'() {
+    const { keySource, createdKey } = initStorage({ encrypt: true });
+    const count = await encryptExisting();
+    console.error(`${createdKey ? `Created key file ${keySource}.\n` : ''}Encrypted ${count} chart${count === 1 ? '' : 's'} in ${CHARTS_DIR} with the key from ${keySource}.`);
+    console.error('Set ENCRYPT_CHARTS=true so new charts are encrypted too.');
+  },
+  decrypt(input, output) {
+    if (!input) throw new StorageKeyError('Usage: graph-mcp decrypt <file.enc> [output]');
+    initStorage({ encrypt: false });
+    const plain = decryptBuffer(fs.readFileSync(input), requireKey());
+    if (output) fs.writeFileSync(output, plain);
+    else process.stdout.write(plain);
+  },
+};
+
 // ---- start ------------------------------------------------------------------
 
-ensureChartsDir();
-const fonts = initFonts();
-
-const httpServer = http.createServer((req, res) => {
-  handle(req, res).catch((err) => {
-    log(`${req.method} ${req.url} failed: ${err?.stack || err}`);
-    if (!res.headersSent) sendRpcError(res, 500, -32603, 'Internal server error.');
-    else res.destroy();
-  });
-});
-
-httpServer.on('error', (err) => {
-  if (err.code === 'EADDRINUSE') {
-    console.error(`Port ${PORT} is already in use. Stop the other process, or start with --port <number>.`);
-  } else {
-    console.error(`Could not start the server: ${err.message}`);
+const [command, ...commandArgs] = process.argv.slice(2);
+if (command && !command.startsWith('-')) {
+  const run = COMMANDS[command];
+  if (!run) {
+    console.error(`Unknown command: ${command}. Commands: ${Object.keys(COMMANDS).join(', ')}.`);
+    process.exit(2);
   }
-  process.exit(1);
-});
-
-httpServer.listen(PORT, HOST, () => {
-  const shown = PUBLIC_URL || `http://${boundToLoopback ? 'localhost' : HOST}:${PORT}`;
-  console.error(`${SERVER_INFO.name} ${SERVER_INFO.version}`);
-  console.error(`  MCP endpoint  ${shown}/mcp`);
-  console.error(`  Gallery       ${shown}/`);
-  console.error(`  Charts saved  ${CHARTS_DIR}`);
-  console.error(`  Font          ${fonts.font ?? 'none found'}`);
-  if (fonts.warning) console.error(`\nWarning: ${fonts.warning}`);
-  if (!boundToLoopback) {
-    console.error(
-      `\nWarning: listening on ${HOST}, so other machines can reach this server and it has no authentication. ` +
-        'Keep it on a trusted network or behind a proxy that adds access control.'
+  Promise.resolve()
+    .then(() => run(...commandArgs))
+    .then(
+      () => process.exit(0),
+      (err) => {
+        console.error(err instanceof StorageKeyError ? err.message : err?.stack || err);
+        process.exit(1);
+      }
     );
-  }
-});
-
-function shutdown() {
-  httpServer.close(() => process.exit(0));
-  httpServer.closeAllConnections?.();
-  setTimeout(() => process.exit(0), 2000).unref();
+} else {
+  start();
 }
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
+
+function start() {
+  ensureChartsDir();
+  let encryption;
+  try {
+    encryption = initStorage();
+  } catch (err) {
+    console.error(err instanceof StorageKeyError ? err.message : `Could not set up chart storage: ${err.message}`);
+    process.exit(1);
+  }
+  const fonts = initFonts();
+
+  const httpServer = http.createServer((req, res) => {
+    handle(req, res).catch((err) => {
+      log(`${req.method} ${req.url} failed: ${err?.stack || err}`);
+      if (!res.headersSent) sendRpcError(res, 500, -32603, 'Internal server error.');
+      else res.destroy();
+    });
+  });
+
+  httpServer.on('error', (err) => {
+    if (err.code === 'EADDRINUSE') {
+      console.error(`Port ${PORT} is already in use. Stop the other process, or start with --port <number>.`);
+    } else {
+      console.error(`Could not start the server: ${err.message}`);
+    }
+    process.exit(1);
+  });
+
+  httpServer.listen(PORT, HOST, () => {
+    const shown = PUBLIC_URL || `http://${boundToLoopback ? 'localhost' : HOST}:${PORT}`;
+    console.error(`${SERVER_INFO.name} ${SERVER_INFO.version}`);
+    console.error(`  MCP endpoint  ${shown}/mcp`);
+    console.error(`  Gallery       ${shown}/`);
+    console.error(`  Charts saved  ${CHARTS_DIR}`);
+    console.error(
+      `  Encryption    ${
+        encryption.encrypt
+          ? `on, AES-256-GCM, key from ${encryption.keySource}${encryption.createdKey ? ' (created now: back it up)' : ''}`
+          : encryption.keySource
+            ? `off for new charts (key from ${encryption.keySource} still reads encrypted ones)`
+            : 'off'
+      }`
+    );
+    console.error(`  Font          ${fonts.font ?? 'none found'}`);
+    if (fonts.warning) console.error(`\nWarning: ${fonts.warning}`);
+    if (!boundToLoopback) {
+      console.error(
+        `\nWarning: listening on ${HOST}, so other machines can reach this server and it has no authentication. ` +
+          'Keep it on a trusted network or behind a proxy that adds access control.'
+      );
+    }
+  });
+
+  function shutdown() {
+    httpServer.close(() => process.exit(0));
+    httpServer.closeAllConnections?.();
+    setTimeout(() => process.exit(0), 2000).unref();
+  }
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}

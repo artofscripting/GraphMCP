@@ -695,7 +695,11 @@ function respond({ body, kind, notes, format, width, height, args, saved, contex
     format === 'png' && args.scale !== 1
       ? `${width}x${height} px (${Math.round(width * args.scale)}x${Math.round(height * args.scale)} image at scale ${args.scale})`
       : `${width}x${height} px`;
-  const lines = [`${kind} rendered as ${format.toUpperCase()}, ${size}.`, `URL: ${url}`, `File: ${saved.path}`];
+  const lines = [
+    `${kind} rendered as ${format.toUpperCase()}, ${size}.`,
+    `URL: ${url}`,
+    saved.encrypted ? `File: ${saved.path} (encrypted at rest; the URL serves it decrypted)` : `File: ${saved.path}`,
+  ];
   if (format === 'html') lines.push(hint || (in3d ? 'Open the URL in a browser for the interactive chart; drag to turn it.' : 'Open the URL in a browser for the interactive chart.'));
   const content = [];
 

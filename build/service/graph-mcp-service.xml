@@ -16,6 +16,12 @@
        unauthenticated endpoint: read "Access" in README.md first. -->
   <env name="HOST" value="127.0.0.1" />
   <env name="CHARTS_DIR" value="%ProgramData%\GraphMCP\charts" />
+  <!-- Encryption at rest (AES-256-GCM). The installer sets ENCRYPT_CHARTS
+       from its checkbox. The key is created on first start in a folder only
+       the service, SYSTEM and Administrators can open. Back it up: charts
+       cannot be read without it. -->
+  <env name="ENCRYPT_CHARTS" value="false" />
+  <env name="CHARTS_KEY_FILE" value="%ProgramData%\GraphMCP\key\charts.key" />
 
   <startmode>Automatic</startmode>
   <delayedAutoStart>true</delayedAutoStart>

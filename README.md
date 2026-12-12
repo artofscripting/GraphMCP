@@ -16,7 +16,7 @@ npm start
 ```
 
 ```
-graph-mcp 1.0.0
+graph-mcp 1.1.0
   MCP endpoint  http://localhost:8555/mcp
   Gallery       http://localhost:8555/
 ```
@@ -225,6 +225,7 @@ The installer:
 - installs to `C:\Program Files\Graph MCP` and asks for the port (default 8555; an upgrade keeps the previous one)
 - registers and starts the **Graph MCP Server** service: automatic (delayed) start, restart on failure, running as the low-privilege `LocalService` account, listening on 127.0.0.1 only
 - writes charts to `C:\ProgramData\GraphMCP\charts` and logs to `C:\ProgramData\GraphMCP\logs`
+- offers to encrypt the saved charts (off by default; see [Encrypted storage](#encrypted-storage)). The key goes to `C:\ProgramData\GraphMCP\key`, a folder only the service, SYSTEM and Administrators can open. For an unattended install: `GraphMCP-Setup-<version>.exe /VERYSILENT /ENCRYPT=yes`
 - stops and removes the service on uninstall, and keeps the charts and logs folder
 
 Manage the service with `services.msc`, or from the install folder: `graph-mcp-service.exe status | stop | start | restart`. To change the port later, edit `PORT` in `graph-mcp-service.xml` and restart the service.
@@ -236,12 +237,31 @@ Manage the service with `services.msc`, or from the install folder: `graph-mcp-s
 | `--port` / `PORT` | 8555 | Port to listen on |
 | `--host` / `HOST` | 127.0.0.1 | Address to bind |
 | `CHARTS_DIR` | `./charts` | Where charts are saved |
+| `ENCRYPT_CHARTS` / `--encrypt` | off | Encrypt charts saved from now on (see [Encrypted storage](#encrypted-storage)) |
+| `CHARTS_KEY` | | The 256-bit key as 64 hex characters. Takes precedence over the key file |
+| `CHARTS_KEY_FILE` | `charts.key` next to `CHARTS_DIR` | The key file. Created on first start when encryption is on and no key exists |
 | `PUBLIC_URL` | from the request | Base URL used in returned links, e.g. behind a proxy |
 | `ALLOWED_HOSTS` | | Extra hostnames to accept in the `Host` header, comma separated |
 | `ALLOWED_ORIGINS` | | Extra browser origins allowed to call `/mcp`, comma separated. `https://artofscripting.github.io` (the AI-Cyber-Operator web app) is always allowed |
 | `CHART_THEME` | `auto` | Default `theme` for every chart. `dark` also makes `auto` draw PNG and SVG dark |
 | `CHART_FONT` | | Installed font family to use for PNG and SVG text |
 | `CHART_FONT_PATH` | | A `.ttf` / `.otf` file to load and use instead |
+
+## Encrypted storage
+
+Charts are saved as plain files by default. With `ENCRYPT_CHARTS=true` (or `--encrypt`) each chart is written as `<name>.<format>.enc`, sealed with AES-256-GCM under a fresh random IV, and is only decrypted in memory when its URL is requested. Links and the gallery work as before, and the gallery marks encrypted charts. A file that was changed on disk fails its authentication check and is refused instead of served.
+
+The key is read from `CHARTS_KEY`, else from the key file, which the server creates the first time it starts with encryption on. **Back up the key: without it the encrypted charts cannot be recovered.** A key that is configured is always loaded, so charts encrypted earlier stay readable after encryption is turned off for new ones, and charts saved before it was turned on stay readable too.
+
+```sh
+graph-mcp keygen                          # print a new key (for CHARTS_KEY)
+graph-mcp encrypt-existing                # encrypt the plain charts already in CHARTS_DIR
+graph-mcp decrypt chart-1a2b3c4d.png.enc out.png   # decrypt one file (stdout without out)
+```
+
+From source, replace `graph-mcp` with `node src/server.js`. `encrypt-existing` deletes each plain file only after its encrypted copy decrypts back to the same bytes. Deleting a file does not wipe the disk blocks it used, so on a disk that held plain charts, old content may still be recoverable with forensic tools.
+
+What it protects: chart files copied off the machine, backups, and other accounts that can read `CHARTS_DIR` but not the key. What it does not: anyone who can read the key file or run as the service account, and anyone who can reach the server, which serves every chart decrypted to any local caller (see [Access](#access)). Put the key file somewhere only the server's account can read; the Windows installer does that for you.
 
 ## Access
 

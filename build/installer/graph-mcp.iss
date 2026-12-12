@@ -43,6 +43,7 @@ SetupLogging=yes
 Name: "{#DataDir}"; Permissions: service-modify
 Name: "{#DataDir}\charts"; Permissions: service-modify
 Name: "{#DataDir}\logs"; Permissions: service-modify
+Name: "{#DataDir}\key"
 
 [Files]
 Source: "{#SourceDir}\graph-mcp.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -56,6 +57,9 @@ Name: "{autoprograms}\Graph MCP gallery"; Filename: "http://localhost:{code:GetP
 Name: "{autoprograms}\Graph MCP charts folder"; Filename: "{#DataDir}\charts"
 
 [Run]
+; The key folder drops inherited access (ProgramData lets every user read):
+; only SYSTEM, Administrators and the service account (LocalService) may open it.
+Filename: "{sys}\icacls.exe"; Parameters: """{#DataDir}\key"" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-19:(OI)(CI)M"; Flags: runhidden waituntilterminated; StatusMsg: "Securing the key folder..."
 Filename: "{app}\{#ServiceExe}"; Parameters: "install"; Flags: runhidden waituntilterminated; StatusMsg: "Registering the Graph MCP service..."
 Filename: "{app}\{#ServiceExe}"; Parameters: "start"; Flags: runhidden waituntilterminated; StatusMsg: "Starting the Graph MCP service..."
 Filename: "http://localhost:{code:GetPort}/"; Description: "Open the chart gallery"; Flags: postinstall shellexec skipifsilent nowait unchecked
@@ -69,6 +73,7 @@ Filename: "{app}\{#ServiceExe}"; Parameters: "uninstall"; Flags: runhidden waitu
 [Code]
 var
   PortPage: TInputQueryWizardPage;
+  EncryptPage: TInputOptionWizardPage;
 
 function GetPort(Param: String): String;
 begin
@@ -78,18 +83,43 @@ begin
     Result := GetPreviousData('Port', '8555');
 end;
 
+function GetEncrypt(Param: String): String;
+begin
+  if Assigned(EncryptPage) then
+  begin
+    if EncryptPage.Values[0] then Result := 'true' else Result := 'false';
+  end
+  else
+    Result := GetPreviousData('EncryptCharts', 'false');
+end;
+
 procedure InitializeWizard;
+var
+  Param: String;
 begin
   PortPage := CreateInputQueryPage(wpSelectDir, 'Server port',
     'Which port should the MCP server listen on?',
     'The server listens on this machine only (127.0.0.1). MCP clients connect to http://localhost:<port>/mcp.');
   PortPage.Add('Port:', False);
   PortPage.Values[0] := GetPreviousData('Port', '8555');
+
+  EncryptPage := CreateInputOptionPage(PortPage.ID, 'Stored charts',
+    'Should charts be encrypted on disk?',
+    'Charts are saved in ' + ExpandConstant('{#DataDir}\charts') + '. Encrypted, they can only be read through the server (or with the key). ' +
+    'The key is created at first start in ' + ExpandConstant('{#DataDir}\key') + ', which only the service and administrators can open. Back it up: without it, encrypted charts are lost.',
+    False, False);
+  EncryptPage.Add('Encrypt charts saved on disk (AES-256-GCM)');
+  EncryptPage.Values[0] := GetPreviousData('EncryptCharts', 'false') = 'true';
+  // Unattended installs: setup.exe /VERYSILENT /ENCRYPT=yes (or /ENCRYPT=no).
+  Param := Lowercase(ExpandConstant('{param:ENCRYPT|}'));
+  if Param <> '' then
+    EncryptPage.Values[0] := (Param = 'yes') or (Param = 'true') or (Param = '1');
 end;
 
 procedure RegisterPreviousData(PreviousDataKey: Integer);
 begin
   SetPreviousData(PreviousDataKey, 'Port', GetPort(''));
+  SetPreviousData(PreviousDataKey, 'EncryptCharts', GetEncrypt(''));
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -137,6 +167,7 @@ begin
     Xml := String(Raw);
     StringChangeEx(Xml, '<env name="PORT" value="8555" />', '<env name="PORT" value="' + GetPort('') + '" />', True);
     StringChangeEx(Xml, 'localhost:8555/mcp', 'localhost:' + GetPort('') + '/mcp', True);
+    StringChangeEx(Xml, '<env name="ENCRYPT_CHARTS" value="false" />', '<env name="ENCRYPT_CHARTS" value="' + GetEncrypt('') + '" />', True);
     SaveStringToFile(FileName, AnsiString(Xml), False);
   end;
 end;
@@ -144,5 +175,5 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if (CurUninstallStep = usPostUninstall) and DirExists(ExpandConstant('{#DataDir}')) and not UninstallSilent then
-    MsgBox('Saved charts and logs were kept in ' + ExpandConstant('{#DataDir}') + '. Delete that folder to remove them.', mbInformation, MB_OK);
+    MsgBox('Saved charts, logs and the encryption key (if any) were kept in ' + ExpandConstant('{#DataDir}') + '. Delete that folder to remove them.', mbInformation, MB_OK);
 end;

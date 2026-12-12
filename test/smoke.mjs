@@ -140,21 +140,39 @@ const CASES = [
   }],
 ];
 
-function startServer() {
+// GRAPH_MCP_BIN runs the same checks against a built executable (or a
+// bundle run with node: GRAPH_MCP_BIN=out/bundle/graph-mcp.cjs).
+function serverCommand() {
+  const bin = process.env.GRAPH_MCP_BIN;
+  return !bin ? [process.execPath, ['src/server.js']] : bin.endsWith('.cjs') || bin.endsWith('.js') ? [process.execPath, [bin]] : [bin, []];
+}
+
+// Runs one of the server's commands (keygen, decrypt, ...) to completion.
+function runCommand(args, env = {}) {
+  const [cmd, argv] = serverCommand();
   return new Promise((resolve, reject) => {
-    // GRAPH_MCP_BIN runs the same checks against a built executable (or a
-    // bundle run with node: GRAPH_MCP_BIN=out/bundle/graph-mcp.cjs).
-    const bin = process.env.GRAPH_MCP_BIN;
-    const [cmd, argv] = !bin ? [process.execPath, ['src/server.js']] : bin.endsWith('.cjs') || bin.endsWith('.js') ? [process.execPath, [bin]] : [bin, []];
-    const child = spawn(cmd, [...argv, '--port', String(port)], {
+    const child = spawn(cmd, [...argv, ...args], { cwd: root, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+    const out = [];
+    let stderr = '';
+    child.stdout.on('data', (chunk) => out.push(chunk));
+    child.stderr.on('data', (chunk) => (stderr += chunk));
+    child.on('error', reject);
+    child.on('exit', (code) => resolve({ code, stdout: Buffer.concat(out), stderr }));
+  });
+}
+
+function startServer({ listenPort = port, env = { CHARTS_DIR: chartsDir } } = {}) {
+  return new Promise((resolve, reject) => {
+    const [cmd, argv] = serverCommand();
+    const child = spawn(cmd, [...argv, '--port', String(listenPort)], {
       cwd: root,
-      env: { ...process.env, CHARTS_DIR: chartsDir },
+      env: { ...process.env, ...env },
       stdio: ['ignore', 'ignore', 'pipe'],
     });
     let stderr = '';
     child.stderr.on('data', (chunk) => {
       stderr += chunk;
-      if (stderr.includes('MCP endpoint')) resolve(child);
+      if (stderr.includes('Font ')) resolve(Object.assign(child, { banner: stderr }));
     });
     child.on('exit', (code) => reject(new Error(`Server exited with code ${code}:\n${stderr}`)));
     setTimeout(() => reject(new Error(`Server did not start:\n${stderr}`)), 15000).unref();
@@ -546,6 +564,99 @@ try {
   });
 } finally {
   server.kill();
+}
+
+// ---- encryption at rest --------------------------------------------------------
+
+console.log('encryption at rest');
+{
+  const encDir = fs.mkdtempSync(path.join(os.tmpdir(), 'graph-mcp-enc-'));
+  const encCharts = path.join(encDir, 'charts');
+  const keyFile = path.join(encDir, 'charts.key');
+  fs.mkdirSync(encCharts);
+  // A chart saved before encryption was turned on must stay readable.
+  fs.writeFileSync(path.join(encCharts, 'old-plain-00000000.svg'), '<svg xmlns="http://www.w3.org/2000/svg"/>');
+  const encPort = port + 1000;
+  const encBase = `http://localhost:${encPort}`;
+  const env = { CHARTS_DIR: encCharts, CHARTS_KEY_FILE: keyFile, ENCRYPT_CHARTS: 'true', CHARTS_KEY: '' };
+  const encServer = await startServer({ listenPort: encPort, env });
+  let pngFile, pngUrl, htmlFile, servedPng;
+  try {
+    await check('the server says encryption is on and creates a key file', () => {
+      assert.match(encServer.banner, /Encryption +on, AES-256-GCM/);
+      assert.match(fs.readFileSync(keyFile, 'utf8').trim(), /^[0-9a-f]{64}$/);
+    });
+    const client = new Client({ name: 'smoke-test-enc', version: '1.0.0' });
+    await client.connect(new StreamableHTTPClientTransport(new URL(`${encBase}/mcp`)));
+    const png = await client.callTool({ name: 'create_bar_chart', arguments: { labels: months, datasets: [{ label: 'Secret', data: [1, 2, 3, 4, 5, 6] }], format: 'png', title: 'Secret numbers' } });
+    const html = await client.callTool({ name: 'create_line_chart', arguments: { labels: months, datasets: [{ label: 'Secret', data: [6, 5, 4, 3, 2, 1] }], format: 'html', title: 'Secret trend' } });
+    await client.close();
+    await check('charts are written only as .enc files that hold no plain content', () => {
+      const text = textOf(png).join('\n');
+      assert.match(text, /encrypted at rest/);
+      pngUrl = /URL: (\S+)/.exec(text)[1];
+      pngFile = path.basename(pngUrl);
+      htmlFile = path.basename(/URL: (\S+)/.exec(textOf(html).join('\n'))[1]);
+      for (const file of [pngFile, htmlFile]) {
+        assert.ok(!fs.existsSync(path.join(encCharts, file)), `plain ${file} exists`);
+        const sealed = fs.readFileSync(path.join(encCharts, `${file}.enc`));
+        assert.equal(sealed.subarray(0, 4).toString('latin1'), 'GMCE');
+        for (const marker of ['PNG', '<html', 'Secret', 'IHDR']) assert.equal(sealed.includes(marker), false, `${file} contains ${marker}`);
+      }
+    });
+    await check('the URL serves the chart decrypted', async () => {
+      const res = await fetch(pngUrl);
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get('content-type'), 'image/png');
+      const body = (servedPng = Buffer.from(await res.arrayBuffer()));
+      assert.equal(body.subarray(1, 4).toString('latin1'), 'PNG');
+      assert.equal(Number(res.headers.get('content-length')), body.length);
+      const page = await (await fetch(`${encBase}/charts/${htmlFile}`)).text();
+      assert.match(page, /Secret trend/);
+    });
+    await check('plain charts from before still work, and the gallery marks encrypted ones', async () => {
+      assert.equal((await fetch(`${encBase}/charts/old-plain-00000000.svg`)).status, 200);
+      const gallery = await (await fetch(`${encBase}/`)).text();
+      assert.ok(gallery.includes(`${pngFile} · encrypted`));
+      assert.ok(gallery.includes('old-plain-00000000.svg</span>'));
+    });
+    await check('a changed file is refused, not served', async () => {
+      const target = path.join(encCharts, `${htmlFile}.enc`);
+      const bytes = fs.readFileSync(target);
+      bytes[bytes.length - 1] ^= 1;
+      fs.writeFileSync(target, bytes);
+      assert.equal((await fetch(`${encBase}/charts/${htmlFile}`)).status, 500);
+    });
+  } finally {
+    encServer.kill();
+  }
+  await check('decrypt writes the original bytes; a wrong key fails', async () => {
+    const out = path.join(encDir, 'out.png');
+    const ok = await runCommand(['decrypt', path.join(encCharts, `${pngFile}.enc`), out], { CHARTS_KEY_FILE: keyFile, CHARTS_KEY: '' });
+    assert.equal(ok.code, 0, ok.stderr);
+    assert.equal(fs.readFileSync(out).subarray(1, 4).toString('latin1'), 'PNG');
+    assert.ok(servedPng.equals(fs.readFileSync(out)));
+    const keygen = await runCommand(['keygen']);
+    const otherKey = keygen.stdout.toString().trim();
+    assert.match(otherKey, /^[0-9a-f]{64}$/);
+    const bad = await runCommand(['decrypt', path.join(encCharts, `${pngFile}.enc`)], { CHARTS_KEY: otherKey });
+    assert.equal(bad.code, 1);
+    assert.match(bad.stderr, /key is wrong/);
+  });
+  await check('encrypt-existing seals plain charts in place', async () => {
+    const res = await runCommand(['encrypt-existing'], { CHARTS_DIR: encCharts, CHARTS_KEY_FILE: keyFile, CHARTS_KEY: '' });
+    assert.equal(res.code, 0, res.stderr);
+    assert.match(res.stderr, /Encrypted 1 chart/);
+    assert.ok(!fs.existsSync(path.join(encCharts, 'old-plain-00000000.svg')));
+    const back = await runCommand(['decrypt', path.join(encCharts, 'old-plain-00000000.svg.enc')], { CHARTS_KEY_FILE: keyFile, CHARTS_KEY: '' });
+    assert.match(back.stdout.toString(), /^<svg/);
+  });
+  await check('a malformed CHARTS_KEY stops the server with a clear message', async () => {
+    const res = await runCommand(['--port', String(encPort)], { CHARTS_DIR: encCharts, CHARTS_KEY: 'not-a-key' });
+    assert.equal(res.code, 1);
+    assert.match(res.stderr, /not a 256-bit key/);
+  });
+  if (outAt < 0) fs.rmSync(encDir, { recursive: true, force: true });
 }
 
 console.log(failures ? `\n${failures} check(s) failed` : '\nall checks passed');
