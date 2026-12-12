@@ -7,7 +7,7 @@
 <service>
   <id>GraphMCP</id>
   <name>Graph MCP Server</name>
-  <description>Draws charts for MCP clients over Streamable HTTP at http://localhost:__PORT__/mcp (graph-mcp __VERSION__).</description>
+  <description>Draws charts for MCP clients over Streamable HTTP at __SCHEME__://localhost:__PORT__/mcp (graph-mcp __VERSION__).</description>
   <executable>%BASE%\graph-mcp.exe</executable>
   <workingdirectory>%BASE%</workingdirectory>
 
@@ -22,6 +22,13 @@
        cannot be read without it. -->
   <env name="ENCRYPT_CHARTS" value="false" />
   <env name="CHARTS_KEY_FILE" value="%ProgramData%\GraphMCP\key\charts.key" />
+  <!-- HTTPS. The installer sets TLS from its checkbox. The certificate is
+       public (clients may need it, e.g. NODE_EXTRA_CA_CERTS); its private key
+       sits in the locked key folder. Without files there, a self-signed pair
+       for this machine is made. -->
+  <env name="TLS" value="false" />
+  <env name="TLS_CERT_FILE" value="%ProgramData%\GraphMCP\server.crt" />
+  <env name="TLS_KEY_FILE" value="%ProgramData%\GraphMCP\key\server.key" />
 
   <startmode>Automatic</startmode>
   <delayedAutoStart>true</delayedAutoStart>

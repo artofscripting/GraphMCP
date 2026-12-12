@@ -8,6 +8,8 @@
 
 import fs from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
+import path from 'node:path';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { createChartServer, SERVER_INFO, TOOL_NAMES } from './tools.js';
 import { initFonts } from './render.js';
@@ -24,6 +26,7 @@ import {
   readChart,
   requireKey,
 } from './store.js';
+import { TlsError, loadTls, localNames } from './tls.js';
 
 function cliOption(name) {
   const args = process.argv.slice(2);
@@ -37,6 +40,15 @@ const PORT = Number(cliOption('port') ?? process.env.PORT ?? 8555);
 const HOST = cliOption('host') ?? process.env.HOST ?? '127.0.0.1';
 const PUBLIC_URL = (process.env.PUBLIC_URL || '').replace(/\/+$/, '');
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
+const truthy = (value) => /^(1|true|yes|on)$/i.test(String(value ?? '').trim());
+// HTTPS: TLS=true or --tls. Without TLS_CERT_FILE / TLS_KEY_FILE files a
+// self-signed certificate is made (see src/tls.js).
+const TLS_ON = truthy(process.env.TLS) || process.argv.includes('--tls');
+const TLS_DIR = path.join(path.dirname(CHARTS_DIR), 'tls');
+const TLS_CERT_FILE = path.resolve(cliOption('cert') ?? process.env.TLS_CERT_FILE ?? path.join(TLS_DIR, 'server.crt'));
+const TLS_KEY_FILE = path.resolve(cliOption('key') ?? process.env.TLS_KEY_FILE ?? path.join(TLS_DIR, 'server.key'));
+const SCHEME = TLS_ON ? 'https' : 'http';
+const certNames = () => localNames([HOST, PUBLIC_URL && new URL(PUBLIC_URL).hostname, ...listed(process.env.ALLOWED_HOSTS)]);
 
 if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
   console.error(`Invalid port: ${cliOption('port') ?? process.env.PORT}`);
@@ -96,7 +108,7 @@ function originAllowed(origin) {
 function baseUrlFor(req) {
   if (PUBLIC_URL) return PUBLIC_URL;
   const host = String(req.headers.host || '');
-  return /^[a-z0-9.\-[\]:]+$/i.test(host) ? `http://${host}` : `http://localhost:${PORT}`;
+  return /^[a-z0-9.\-[\]:]+$/i.test(host) ? `${SCHEME}://${host}` : `${SCHEME}://localhost:${PORT}`;
 }
 
 // ---- small response helpers -------------------------------------------------
@@ -291,6 +303,8 @@ async function handle(req, res) {
 //   graph-mcp keygen                      print a new 256-bit key
 //   graph-mcp encrypt-existing            encrypt the plain charts already saved
 //   graph-mcp decrypt <file.enc> [out]    write a decrypted copy (stdout if no out)
+//   graph-mcp make-cert [--cert f] [--key f] [--force]
+//                                         make the self-signed HTTPS certificate now
 
 const COMMANDS = {
   keygen() {
@@ -301,6 +315,12 @@ const COMMANDS = {
     const count = await encryptExisting();
     console.error(`${createdKey ? `Created key file ${keySource}.\n` : ''}Encrypted ${count} chart${count === 1 ? '' : 's'} in ${CHARTS_DIR} with the key from ${keySource}.`);
     console.error('Set ENCRYPT_CHARTS=true so new charts are encrypted too.');
+  },
+  'make-cert'() {
+    const tls = loadTls({ certFile: TLS_CERT_FILE, keyFile: TLS_KEY_FILE, names: certNames(), force: process.argv.includes('--force') });
+    console.error(`${tls.created ? 'Created' : 'Kept'} ${tls.selfSigned ? 'self-signed ' : ''}certificate ${tls.certFile} (valid to ${tls.validTo}; ${tls.names}).`);
+    console.error(`Key: ${tls.keyFile}`);
+    console.error(`SHA-256 fingerprint: ${tls.fingerprint}`);
   },
   decrypt(input, output) {
     if (!input) throw new StorageKeyError('Usage: graph-mcp decrypt <file.enc> [output]');
@@ -315,6 +335,8 @@ const COMMANDS = {
 
 const [command, ...commandArgs] = process.argv.slice(2);
 if (command && !command.startsWith('-')) {
+  const pathArgs = commandArgs.filter((arg, i) => !arg.startsWith('--') && !['--cert', '--key'].includes(commandArgs[i - 1]));
+  commandArgs.splice(0, commandArgs.length, ...pathArgs);
   const run = COMMANDS[command];
   if (!run) {
     console.error(`Unknown command: ${command}. Commands: ${Object.keys(COMMANDS).join(', ')}.`);
@@ -342,15 +364,25 @@ function start() {
     console.error(err instanceof StorageKeyError ? err.message : `Could not set up chart storage: ${err.message}`);
     process.exit(1);
   }
+  let tls = null;
+  if (TLS_ON) {
+    try {
+      tls = loadTls({ certFile: TLS_CERT_FILE, keyFile: TLS_KEY_FILE, names: certNames() });
+    } catch (err) {
+      console.error(err instanceof TlsError ? err.message : `Could not set up HTTPS: ${err.message}`);
+      process.exit(1);
+    }
+  }
   const fonts = initFonts();
 
-  const httpServer = http.createServer((req, res) => {
+  const onRequest = (req, res) => {
     handle(req, res).catch((err) => {
       log(`${req.method} ${req.url} failed: ${err?.stack || err}`);
       if (!res.headersSent) sendRpcError(res, 500, -32603, 'Internal server error.');
       else res.destroy();
     });
-  });
+  };
+  const httpServer = tls ? https.createServer({ cert: tls.cert, key: tls.key }, onRequest) : http.createServer(onRequest);
 
   httpServer.on('error', (err) => {
     if (err.code === 'EADDRINUSE') {
@@ -362,7 +394,7 @@ function start() {
   });
 
   httpServer.listen(PORT, HOST, () => {
-    const shown = PUBLIC_URL || `http://${boundToLoopback ? 'localhost' : HOST}:${PORT}`;
+    const shown = PUBLIC_URL || `${SCHEME}://${boundToLoopback ? 'localhost' : HOST}:${PORT}`;
     console.error(`${SERVER_INFO.name} ${SERVER_INFO.version}`);
     console.error(`  MCP endpoint  ${shown}/mcp`);
     console.error(`  Gallery       ${shown}/`);
@@ -376,7 +408,18 @@ function start() {
             : 'off'
       }`
     );
+    if (tls) {
+      console.error(`  HTTPS         ${tls.selfSigned ? 'self-signed ' : ''}certificate ${tls.certFile}${tls.created ? ' (created now)' : ''}, valid to ${tls.validTo}`);
+      console.error(`                SHA-256 ${tls.fingerprint}`);
+    }
     console.error(`  Font          ${fonts.font ?? 'none found'}`);
+    if (tls?.expired) console.error(`\nWarning: the certificate ${tls.certFile} has expired. Clients will refuse it.`);
+    if (tls?.selfSigned) {
+      console.error(
+        `\nThe certificate is self-signed: clients trust it only once it is added to their trust store ` +
+          `(Windows: certutil -addstore Root "${tls.certFile}"; Node clients: NODE_EXTRA_CA_CERTS="${tls.certFile}").`
+      );
+    }
     if (fonts.warning) console.error(`\nWarning: ${fonts.warning}`);
     if (!boundToLoopback) {
       console.error(

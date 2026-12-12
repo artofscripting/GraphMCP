@@ -7,6 +7,7 @@
 
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { X509Certificate } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -657,6 +658,90 @@ console.log('encryption at rest');
     assert.match(res.stderr, /not a 256-bit key/);
   });
   if (outAt < 0) fs.rmSync(encDir, { recursive: true, force: true });
+}
+
+// ---- HTTPS --------------------------------------------------------------------
+
+console.log('https');
+{
+  const tlsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'graph-mcp-tls-'));
+  const tlsPort = port + 2000;
+  const certFile = path.join(tlsDir, 'tls', 'server.crt');
+  const keyFile = path.join(tlsDir, 'tls', 'server.key');
+  const env = { CHARTS_DIR: path.join(tlsDir, 'charts'), TLS: 'true', TLS_CERT_FILE: '', TLS_KEY_FILE: '' };
+  delete env.TLS_CERT_FILE;
+  delete env.TLS_KEY_FILE;
+  // A client that trusts only this certificate, the way an MCP client would
+  // with NODE_EXTRA_CA_CERTS. It calls a tool and fetches the returned link.
+  const client = (url) =>
+    new Promise((resolve, reject) => {
+      const script = `
+        import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+        import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+        const client = new Client({ name: 'tls-check', version: '1.0.0' });
+        await client.connect(new StreamableHTTPClientTransport(new URL(${JSON.stringify(url)})));
+        const result = await client.callTool({ name: 'create_pie_chart', arguments: { labels: ['a', 'b'], values: [1, 2], format: 'svg', inline: false } });
+        const text = result.content.map((c) => c.text).join(' '); const m = /URL: (\\S+)/.exec(text); if (!m) throw new Error(text); const link = m[1];
+        const res = await fetch(link);
+        console.log(JSON.stringify({ link, status: res.status, type: res.headers.get('content-type') }));
+        await client.close();`;
+      const child = spawn(process.execPath, ['--input-type=module', '-e', script], { cwd: root, env: { ...process.env, NODE_EXTRA_CA_CERTS: certFile }, stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '';
+      let err = '';
+      child.stdout.on('data', (c) => (out += c));
+      child.stderr.on('data', (c) => (err += c));
+      child.on('error', reject);
+      child.on('exit', (code) => (code === 0 ? resolve(JSON.parse(out)) : reject(new Error(err || `exit ${code}`))));
+    });
+
+  let fingerprint;
+  let tlsServer = await startServer({ listenPort: tlsPort, env });
+  try {
+    await check('TLS=true with no certificate makes a self-signed one for this machine', () => {
+      assert.match(tlsServer.banner, /MCP endpoint +https:\/\/localhost:/);
+      assert.match(tlsServer.banner, /HTTPS +self-signed certificate .* \(created now\)/);
+      fingerprint = /SHA-256 ([0-9A-F:]+)/.exec(tlsServer.banner)[1];
+      const x509 = new X509Certificate(fs.readFileSync(certFile));
+      assert.equal(x509.ca, false);
+      assert.ok(x509.verify(x509.publicKey));
+      assert.equal(x509.checkHost('localhost'), 'localhost');
+      assert.equal(x509.checkIP('127.0.0.1'), '127.0.0.1');
+      assert.equal(x509.checkIP('::1'), '::1');
+      assert.deepEqual(x509.keyUsage, ['1.3.6.1.5.5.7.3.1']);
+      assert.ok(fs.existsSync(keyFile));
+    });
+    await check('an MCP client that trusts the certificate works over HTTPS, and links are https', async () => {
+      const result = await client(`https://localhost:${tlsPort}/mcp`);
+      assert.match(result.link, /^https:\/\/localhost:/);
+      assert.equal(result.status, 200);
+      assert.match(result.type, /image\/svg\+xml/);
+    });
+    await check('a client that does not trust it is refused', async () => {
+      const err = await fetch(`https://localhost:${tlsPort}/health`).then(() => null, (e) => e);
+      assert.ok(err, 'fetch should fail');
+      assert.match(String(err.cause?.code), /SELF_SIGNED|UNABLE_TO_VERIFY/);
+    });
+  } finally {
+    tlsServer.kill();
+  }
+  await check('a restart reuses the certificate', async () => {
+    await new Promise((r) => setTimeout(r, 300));
+    tlsServer = await startServer({ listenPort: tlsPort, env });
+    tlsServer.kill();
+    assert.doesNotMatch(tlsServer.banner, /created now/);
+    assert.equal(/SHA-256 ([0-9A-F:]+)/.exec(tlsServer.banner)[1], fingerprint);
+  });
+  await check('make-cert --force replaces it; a certificate without its key stops the server', async () => {
+    const made = await runCommand(['make-cert', '--cert', certFile, '--key', keyFile, '--force']);
+    assert.equal(made.code, 0, made.stderr);
+    assert.match(made.stderr, /Created self-signed certificate/);
+    assert.notEqual(/SHA-256 fingerprint: (\S+)/.exec(made.stderr)[1], fingerprint);
+    fs.rmSync(keyFile);
+    const res = await runCommand(['--port', String(tlsPort)], env);
+    assert.equal(res.code, 1);
+    assert.match(res.stderr, /but not the key/);
+  });
+  if (outAt < 0) fs.rmSync(tlsDir, { recursive: true, force: true });
 }
 
 console.log(failures ? `\n${failures} check(s) failed` : '\nall checks passed');

@@ -156,7 +156,7 @@ let haveWinsw = fs.existsSync(winsw);
 if (haveWinsw) {
   fs.copyFileSync(winsw, out('app', 'graph-mcp-service.exe'));
   // The port is filled in by the installer; 8555 when the files are used by hand.
-  const xml = fs.readFileSync(path.join(root, 'build', 'service', 'graph-mcp-service.xml'), 'utf8').replace(/__PORT__/g, '8555').replace(/__VERSION__/g, pkg.version);
+  const xml = fs.readFileSync(path.join(root, 'build', 'service', 'graph-mcp-service.xml'), 'utf8').replace(/__PORT__/g, '8555').replace(/__SCHEME__/g, 'http').replace(/__VERSION__/g, pkg.version);
   fs.writeFileSync(out('app', 'graph-mcp-service.xml'), xml);
   console.log('graph-mcp-service.exe + graph-mcp-service.xml');
 } else {

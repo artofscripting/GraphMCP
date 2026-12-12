@@ -16,7 +16,7 @@ npm start
 ```
 
 ```
-graph-mcp 1.1.0
+graph-mcp 1.2.0
   MCP endpoint  http://localhost:8555/mcp
   Gallery       http://localhost:8555/
 ```
@@ -226,6 +226,7 @@ The installer:
 - registers and starts the **Graph MCP Server** service: automatic (delayed) start, restart on failure, running as the low-privilege `LocalService` account, listening on 127.0.0.1 only
 - writes charts to `C:\ProgramData\GraphMCP\charts` and logs to `C:\ProgramData\GraphMCP\logs`
 - offers to encrypt the saved charts (off by default; see [Encrypted storage](#encrypted-storage)). The key goes to `C:\ProgramData\GraphMCP\key`, a folder only the service, SYSTEM and Administrators can open. For an unattended install: `GraphMCP-Setup-<version>.exe /VERYSILENT /ENCRYPT=yes`
+- offers HTTPS (off by default; see [HTTPS](#https)), with your own certificate or a self-signed one it makes for this computer, and can add the self-signed one to the computer's trusted roots. The certificate is saved as `C:\ProgramData\GraphMCP\server.crt` and its key in the locked `key` folder. Unattended: `/HTTPS=yes`, plus `/TRUSTCERT=no` to skip trusting it, or `/CERT=<file> /CERTKEY=<file>` for your own
 - stops and removes the service on uninstall, and keeps the charts and logs folder
 
 Manage the service with `services.msc`, or from the install folder: `graph-mcp-service.exe status | stop | start | restart`. To change the port later, edit `PORT` in `graph-mcp-service.xml` and restart the service.
@@ -240,12 +241,31 @@ Manage the service with `services.msc`, or from the install folder: `graph-mcp-s
 | `ENCRYPT_CHARTS` / `--encrypt` | off | Encrypt charts saved from now on (see [Encrypted storage](#encrypted-storage)) |
 | `CHARTS_KEY` | | The 256-bit key as 64 hex characters. Takes precedence over the key file |
 | `CHARTS_KEY_FILE` | `charts.key` next to `CHARTS_DIR` | The key file. Created on first start when encryption is on and no key exists |
+| `TLS` / `--tls` | off | Serve HTTPS instead of HTTP (see [HTTPS](#https)) |
+| `TLS_CERT_FILE` / `--cert` | `tls/server.crt` next to `CHARTS_DIR` | Certificate (PEM, may include the chain). Self-signed one made here if neither file exists |
+| `TLS_KEY_FILE` / `--key` | `tls/server.key` next to `CHARTS_DIR` | Its private key (PEM, no passphrase) |
 | `PUBLIC_URL` | from the request | Base URL used in returned links, e.g. behind a proxy |
 | `ALLOWED_HOSTS` | | Extra hostnames to accept in the `Host` header, comma separated |
 | `ALLOWED_ORIGINS` | | Extra browser origins allowed to call `/mcp`, comma separated. `https://artofscripting.github.io` (the AI-Cyber-Operator web app) is always allowed |
 | `CHART_THEME` | `auto` | Default `theme` for every chart. `dark` also makes `auto` draw PNG and SVG dark |
 | `CHART_FONT` | | Installed font family to use for PNG and SVG text |
 | `CHART_FONT_PATH` | | A `.ttf` / `.otf` file to load and use instead |
+
+## HTTPS
+
+`TLS=true` (or `--tls`) serves everything, including `/mcp`, the gallery and chart links, over HTTPS on the same port. The server uses the PEM certificate and key at `TLS_CERT_FILE` / `TLS_KEY_FILE`. When neither file exists it makes a **self-signed** certificate for this computer and saves it there, so later starts reuse it. The certificate covers `localhost`, `127.0.0.1`, `::1`, the computer name and any `HOST`, `PUBLIC_URL` or `ALLOWED_HOSTS` name. It uses ECDSA P-256 and is valid for 825 days. It is marked "not a CA", so trusting it cannot vouch for any other site. A self-signed certificate within 30 days of expiry is replaced at start; one you supply is never touched.
+
+```sh
+graph-mcp make-cert [--cert server.crt] [--key server.key] [--force]   # make (or check) the pair now
+```
+
+Clients accept a self-signed certificate only once they trust it:
+
+- **Browsers on Windows** (Edge, Chrome) use the computer's trusted roots. The installer can add the certificate there; by hand: `certutil -addstore Root C:\ProgramData\GraphMCP\server.crt` (as administrator).
+- **Node-based MCP clients** (Claude Code, the MCP Inspector) ignore that store by default. Start them with `NODE_EXTRA_CA_CERTS=C:\ProgramData\GraphMCP\server.crt`, or `NODE_USE_SYSTEM_CA=1` once the certificate is in the trusted roots.
+- **Other clients**: add the certificate to their trust store, or use a certificate from a CA they already trust.
+
+If the server renews its self-signed certificate (after about two years), trust the new one the same way, or run setup again.
 
 ## Encrypted storage
 
